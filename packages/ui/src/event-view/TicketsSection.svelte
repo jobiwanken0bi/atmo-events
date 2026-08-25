@@ -2,6 +2,7 @@
 	import { Badge, Button, Modal } from '@foxui/core';
 	import {
 		formatTicketPrice,
+		isTicketTierBuyable,
 		type EventTicketingView,
 		type TicketOrderPreviewView,
 		type TicketTierView
@@ -32,6 +33,7 @@
 		hostName,
 		open = $bindable(false),
 		standalone = false,
+		salesClosed = false,
 		onbuy,
 		onpreviewoffer,
 		onlogin
@@ -43,6 +45,8 @@
 		open?: boolean;
 		/** Keeps ticket access available for imported, externally-RSVP'd events. */
 		standalone?: boolean;
+		/** Access-only mode used after the event ends. */
+		salesClosed?: boolean;
 		/** Starts a purchase (redirect to ATM checkout) or an immediate free claim. */
 		onbuy?: (input: {
 			tierId: string;
@@ -85,6 +89,9 @@
 	let hasAvailableTickets = $derived(ticketing.tiers.some(isBuyable));
 	let activeViewerTickets = $derived(
 		ticketing.viewerTickets.filter((ticket) => ticket.status === 'active')
+	);
+	let viewableViewerTickets = $derived(
+		activeViewerTickets.filter((ticket) => typeof ticket.scanUrl === 'string' && !!ticket.scanUrl)
 	);
 	let lowestPrice = $derived.by(() => {
 		const visible = ticketing.tiers.filter((tier) => tier.status !== 'hidden');
@@ -219,7 +226,7 @@
 	}
 
 	function isBuyable(tier: TicketTierView): boolean {
-		return tier.status === 'available' && tier.availableQuantity > 0;
+		return isTicketTierBuyable(tier, salesClosed);
 	}
 
 	function openTicketPicker() {
@@ -228,7 +235,7 @@
 	}
 
 	async function buy(tier: TicketTierView) {
-		if (!onbuy || buyingTierId) return;
+		if (salesClosed || !onbuy || buyingTierId) return;
 		errorMessage = null;
 		const normalizedOfferCode = normalizeTicketOfferCode(appliedOfferCode);
 		if (normalizedOfferCode && normalizedOfferCode.length < 3) {
@@ -396,7 +403,11 @@
 			<div class="min-w-0">
 				<div class="flex flex-wrap items-center gap-2">
 					<p class="text-base-900 dark:text-base-50 font-semibold">
-						{#if lowestPrice}
+						{#if salesClosed && viewableViewerTickets.length === 1}
+							Your ticket
+						{:else if salesClosed && viewableViewerTickets.length > 1}
+							Your tickets
+						{:else if lowestPrice}
 							Tickets from {formatTicketPrice(lowestPrice.unitAmount, lowestPrice.currency)}
 						{:else}
 							Event tickets
@@ -406,23 +417,48 @@
 						<Badge size="sm" variant="secondary">Test mode</Badge>
 					{/if}
 				</div>
-				{#if hasPaidTickets}
+				{#if salesClosed}
+					<p class="text-base-500 dark:text-base-400 mt-1 text-xs">
+						Ticket sales have ended. {viewableViewerTickets.length === 1
+							? 'Your ticket remains'
+							: 'Your tickets remain'} available here.
+					</p>
+				{:else if hasPaidTickets}
 					<p class="text-base-500 dark:text-base-400 mt-1 text-xs">
 						Payments go directly to {hostName}.
 					</p>
 				{/if}
 			</div>
-			<Button onclick={openTicketPicker} class="w-full shrink-0 sm:w-auto">
-				<svg viewBox="0 0 24 24" fill="none" class="size-4" aria-hidden="true">
-					<path
-						d="M5.5 7.25h13a1.75 1.75 0 0 1 1.75 1.75v1a2.25 2.25 0 0 0 0 4v1A1.75 1.75 0 0 1 18.5 16.75h-13A1.75 1.75 0 0 1 3.75 15v-1a2.25 2.25 0 0 0 0-4V9A1.75 1.75 0 0 1 5.5 7.25Z"
-						stroke="currentColor"
-						stroke-width="1.5"
-					/>
-					<path d="M9 7.5v9" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2" />
-				</svg>
-				{activeViewerTickets.length > 0 || !hasAvailableTickets ? 'View tickets' : 'Buy tickets'}
-			</Button>
+			{#if salesClosed && viewableViewerTickets.length === 1 && viewableViewerTickets[0].scanUrl}
+				<Button
+					href={viewableViewerTickets[0].scanUrl}
+					target="_blank"
+					rel="noopener noreferrer"
+					class="w-full shrink-0 sm:w-auto"
+				>
+					<svg viewBox="0 0 24 24" fill="none" class="size-4" aria-hidden="true">
+						<path
+							d="M5.5 7.25h13a1.75 1.75 0 0 1 1.75 1.75v1a2.25 2.25 0 0 0 0 4v1A1.75 1.75 0 0 1 18.5 16.75h-13A1.75 1.75 0 0 1 3.75 15v-1a2.25 2.25 0 0 0 0-4V9A1.75 1.75 0 0 1 5.5 7.25Z"
+							stroke="currentColor"
+							stroke-width="1.5"
+						/>
+						<path d="M9 7.5v9" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2" />
+					</svg>
+					View ticket
+				</Button>
+			{:else}
+				<Button onclick={openTicketPicker} class="w-full shrink-0 sm:w-auto">
+					<svg viewBox="0 0 24 24" fill="none" class="size-4" aria-hidden="true">
+						<path
+							d="M5.5 7.25h13a1.75 1.75 0 0 1 1.75 1.75v1a2.25 2.25 0 0 0 0 4v1A1.75 1.75 0 0 1 18.5 16.75h-13A1.75 1.75 0 0 1 3.75 15v-1a2.25 2.25 0 0 0 0-4V9A1.75 1.75 0 0 1 5.5 7.25Z"
+							stroke="currentColor"
+							stroke-width="1.5"
+						/>
+						<path d="M9 7.5v9" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2" />
+					</svg>
+					{activeViewerTickets.length > 0 || !hasAvailableTickets ? 'View tickets' : 'Buy tickets'}
+				</Button>
+			{/if}
 		</div>
 	</section>
 {/if}
@@ -457,7 +493,13 @@
 					<path d="M9 7.5v9" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2" />
 				</svg>
 			{/if}
-			<h2 class="text-base-900 dark:text-base-50 text-xl font-bold">Choose tickets</h2>
+			<h2 class="text-base-900 dark:text-base-50 text-xl font-bold">
+				{salesClosed
+					? viewableViewerTickets.length === 1
+						? 'Your ticket'
+						: 'Your tickets'
+					: 'Choose tickets'}
+			</h2>
 			{#if ticketing.environment === 'test'}
 				<Badge size="sm" variant="secondary">No real charges</Badge>
 			{/if}
@@ -551,7 +593,7 @@
 									variant="secondary"
 									class="shrink-0"
 								>
-									View pass
+									View ticket
 								</Button>
 							{/if}
 						</li>
@@ -560,7 +602,7 @@
 			</section>
 		{/if}
 
-		<section aria-labelledby="ticket-options-title">
+		<section aria-labelledby="ticket-options-title" hidden={salesClosed}>
 			<h3
 				id="ticket-options-title"
 				class="text-base-500 dark:text-base-400 mb-2 text-xs font-semibold tracking-wider uppercase"
@@ -656,7 +698,7 @@
 			</ul>
 		</section>
 
-		<div class="border-base-200 dark:border-base-800 mt-4 border-t pt-4">
+		<div class="border-base-200 dark:border-base-800 mt-4 border-t pt-4" hidden={salesClosed}>
 			{#if offerCodeOpen}
 				<label
 					for="atmosphere-ticket-offer-code"
@@ -721,7 +763,7 @@
 			{/if}
 		</div>
 
-		{#if selectedTier && priceSummary}
+		{#if !salesClosed && selectedTier && priceSummary}
 			<section
 				class="border-base-200 dark:border-base-800 bg-base-50 dark:bg-base-900/40 mt-4 rounded-2xl border p-4"
 				aria-labelledby="ticket-order-summary-title"
@@ -734,7 +776,9 @@
 				</h3>
 				<div class="mt-3 flex items-start justify-between gap-4 text-sm">
 					<div class="min-w-0">
-						<p class="text-base-900 dark:text-base-50 truncate font-medium">{selectedTier.title}</p>
+						<p class="text-base-900 dark:text-base-50 truncate font-medium">
+							{selectedTier.title}
+						</p>
 						<p class="text-base-500 dark:text-base-400 mt-0.5 text-xs">
 							Quantity {quantityFor(selectedTier)}
 						</p>
@@ -864,7 +908,7 @@
 			</section>
 		{/if}
 
-		{#if errorMessage}
+		{#if !salesClosed && errorMessage}
 			<div
 				class="mt-4 rounded-xl bg-red-100 px-3 py-2.5 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-300"
 				role="alert"
@@ -873,7 +917,7 @@
 			</div>
 		{/if}
 
-		<p class="text-base-500 dark:text-base-400 mt-4 text-[11px] leading-4">
+		<p class="text-base-500 dark:text-base-400 mt-4 text-[11px] leading-4" hidden={salesClosed}>
 			Tickets are emailed after purchase.{hasPaidTickets
 				? ` Payments go directly to ${hostName}.`
 				: ''}

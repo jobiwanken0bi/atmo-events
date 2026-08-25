@@ -68,6 +68,43 @@ export type EventTicketingView = {
 	purchaseStatus?: 'processing' | 'confirmed';
 };
 
+export type EventTicketAccessPresentation = 'hidden' | 'modal' | 'standalone';
+
+/** True when the viewer has an active ATM-hosted ticket they can open. */
+export function hasViewableViewerTicket(
+	ticketing: Pick<EventTicketingView, 'viewerTickets'> | null | undefined
+): boolean {
+	return (
+		ticketing?.viewerTickets.some(
+			(ticket) =>
+				ticket.status === 'active' && typeof ticket.scanUrl === 'string' && !!ticket.scanUrl
+		) ?? false
+	);
+}
+
+/** Decide whether ticket state is hidden, modal-only, or has its own event-page action. */
+export function getEventTicketAccessPresentation(
+	ticketing: EventTicketingView | null | undefined,
+	isPast: boolean,
+	rsvpExternalOnly: boolean
+): EventTicketAccessPresentation {
+	if (!ticketing) return 'hidden';
+	if (isPast) {
+		if (hasViewableViewerTicket(ticketing)) return 'standalone';
+		return ticketing.purchaseStatus ? 'modal' : 'hidden';
+	}
+	if (ticketing.tiers.length === 0) return 'hidden';
+	return rsvpExternalOnly ? 'standalone' : 'modal';
+}
+
+/** A closed event is never buyable, even if cached ATM inventory still says available. */
+export function isTicketTierBuyable(
+	tier: Pick<TicketTierView, 'status' | 'availableQuantity'>,
+	salesClosed: boolean
+): boolean {
+	return !salesClosed && tier.status === 'available' && tier.availableQuantity > 0;
+}
+
 // Currencies whose smallest unit is the whole unit (no minor-unit scaling).
 const ZERO_DECIMAL_CURRENCIES = new Set([
 	'bif',

@@ -25,8 +25,14 @@ export type { ScheduleEvent, ParentEventRef } from './conference.js';
 export type { EditorAdapter, EditorBlobRef, EditorViewer } from './editor/adapter.js';
 
 // Atmosphere Tickets (ATM) — event page tickets section
-export { formatTicketPrice } from './event-view/tickets.js';
+export {
+	formatTicketPrice,
+	getEventTicketAccessPresentation,
+	hasViewableViewerTicket,
+	isTicketTierBuyable
+} from './event-view/tickets.js';
 export type {
+	EventTicketAccessPresentation,
 	EventTicketingView,
 	OrganizerTicketTermsView,
 	TicketOrderPreviewView,

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { eventUrl, isEventOngoing, type FlatEventRecord } from './contrail.js';
+	import { eventUrl, type FlatEventRecord } from './contrail.js';
 	import { getCDNImageBlobUrl } from './atproto-helpers.js';
 	import { Button, ToggleGroup, ToggleGroupItem } from '@foxui/core';
 	import ShareModal from './ShareModal.svelte';
@@ -29,7 +29,10 @@
 	import InviteShareFlow from './event-view/InviteShareFlow.svelte';
 	import ExternalRsvpNotice from './event-view/ExternalRsvpNotice.svelte';
 	import TicketsSection from './event-view/TicketsSection.svelte';
-	import type { EventTicketingView } from './event-view/tickets.js';
+	import {
+		getEventTicketAccessPresentation,
+		type EventTicketingView
+	} from './event-view/tickets.js';
 	import {
 		buildDescriptionHtml,
 		getLocationData,
@@ -108,6 +111,7 @@
 	// the browser's zone by default.
 	let startDate = $derived(new Date(eventData.startsAt));
 	let endDate = $derived(eventData.endsAt ? new Date(eventData.endsAt) : null);
+	let nowMs = $state(Date.now());
 
 	let locationData = $derived(getLocationData(eventData.locations));
 	let geoLocation: GeoLocation | null = $state(null);
@@ -139,6 +143,29 @@
 		}
 	});
 
+	// Keep time-based controls accurate when a page remains open across an
+	// event boundary, without polling for the rest of the event's lifetime.
+	onMount(() => {
+		const boundaries = [startDate.getTime(), endDate?.getTime()]
+			.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+			.sort((a, b) => a - b);
+		let timer: number | undefined;
+		const updateAtNextBoundary = () => {
+			const currentTime = Date.now();
+			nowMs = currentTime;
+			const nextBoundary = boundaries.find((value) => value > currentTime);
+			if (nextBoundary === undefined) return;
+			timer = window.setTimeout(
+				updateAtNextBoundary,
+				Math.min(nextBoundary - currentTime + 25, 2_147_483_647)
+			);
+		};
+		updateAtNextBoundary();
+		return () => {
+			if (timer !== undefined) window.clearTimeout(timer);
+		};
+	});
+
 	let thumbnailImage = $derived.by(() => {
 		if (!eventData.media || eventData.media.length === 0) return null;
 		const media = eventData.media.find((m) => m.role === 'thumbnail');
@@ -161,8 +188,8 @@
 	let displayImage = $derived(thumbnailImage ?? bannerImage);
 	let isBannerOnly = $derived(!thumbnailImage && !!bannerImage);
 
-	let isOngoing = $derived(isEventOngoing(eventData.startsAt, eventData.endsAt));
-	let isPast = $derived(endDate ? endDate < new Date() : false);
+	let isOngoing = $derived(!!endDate && startDate.getTime() <= nowMs && endDate.getTime() >= nowMs);
+	let isPast = $derived(endDate ? endDate.getTime() < nowMs : false);
 
 	let streamPlaceHandle = $derived.by(() => {
 		const uris = eventData.uris;
@@ -206,6 +233,9 @@
 	// Atmosphere Tickets: present only when the page's server load resolved
 	// ticket tiers for this event (ATM configured + host set up ticketing).
 	let atmTickets: EventTicketingView | null = $derived(data.atmTickets ?? null);
+	let ticketAccessPresentation = $derived(
+		getEventTicketAccessPresentation(atmTickets, isPast, rsvpExternalOnly)
+	);
 	let ticketPickerOpen = $state(false);
 
 	let vodCurrentTime = $state(0);
@@ -348,19 +378,21 @@
 					</div>
 				{/if}
 
+				{#if ticketAccessPresentation !== 'hidden' && atmTickets}
+					<TicketsSection
+						bind:open={ticketPickerOpen}
+						ticketing={atmTickets}
+						loggedIn={viewer.isLoggedIn}
+						{hostName}
+						standalone={ticketAccessPresentation === 'standalone'}
+						salesClosed={isPast}
+						onbuy={onBuyTickets}
+						onpreviewoffer={onPreviewTickets}
+						onlogin={() => adapter.requestLogin()}
+					/>
+				{/if}
+
 				{#if !isPast}
-					{#if atmTickets && atmTickets.tiers.length > 0}
-						<TicketsSection
-							bind:open={ticketPickerOpen}
-							ticketing={atmTickets}
-							loggedIn={viewer.isLoggedIn}
-							{hostName}
-							standalone={rsvpExternalOnly}
-							onbuy={onBuyTickets}
-							onpreviewoffer={onPreviewTickets}
-							onlogin={() => adapter.requestLogin()}
-						/>
-					{/if}
 					{#if rsvpExternalOnly && externalSource?.url}
 						<ExternalRsvpNotice url={externalSource.url} />
 					{:else}
