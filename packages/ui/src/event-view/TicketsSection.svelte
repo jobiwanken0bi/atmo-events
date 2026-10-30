@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Button } from '@foxui/core';
+	import { Badge, Button, Modal } from '@foxui/core';
 	import { formatTicketPrice, type EventTicketingView, type TicketTierView } from './tickets.js';
 
 	// Atmosphere Tickets (ATM) section: tiers + availability, the viewer's own
@@ -9,11 +9,15 @@
 	let {
 		ticketing,
 		loggedIn,
+		hostName,
+		salesClosed = false,
 		onbuy,
 		onlogin
 	}: {
 		ticketing: EventTicketingView;
 		loggedIn: boolean;
+		hostName: string;
+		salesClosed?: boolean;
 		/** Starts a purchase (redirect to ATM checkout) or an immediate free claim. */
 		onbuy?: (input: { tierId: string; quantity: number }) => Promise<void>;
 		onlogin?: () => void;
@@ -22,6 +26,9 @@
 	let quantities = $state<Record<string, number>>({});
 	let buyingTierId = $state<string | null>(null);
 	let errorMessage = $state<string | null>(null);
+	let guestChoiceOpen = $state(false);
+	let pendingGuestTier = $state<TicketTierView | null>(null);
+	let hasPaidTickets = $derived(ticketing.tiers.some((tier) => (tier.unitAmount ?? 0) > 0));
 
 	function isFree(tier: TicketTierView): boolean {
 		return !tier.unitAmount;
@@ -40,7 +47,7 @@
 	}
 
 	function isBuyable(tier: TicketTierView): boolean {
-		return tier.status === 'available' && tier.availableQuantity > 0;
+		return !salesClosed && tier.status === 'available' && tier.availableQuantity > 0;
 	}
 
 	async function buy(tier: TicketTierView) {
@@ -57,6 +64,28 @@
 		} finally {
 			buyingTierId = null;
 		}
+	}
+
+	function startPurchase(tier: TicketTierView) {
+		if (!loggedIn && !isFree(tier)) {
+			pendingGuestTier = tier;
+			guestChoiceOpen = true;
+			return;
+		}
+		void buy(tier);
+	}
+
+	function logInBeforeCheckout() {
+		guestChoiceOpen = false;
+		pendingGuestTier = null;
+		onlogin?.();
+	}
+
+	function continueAsGuest() {
+		const tier = pendingGuestTier;
+		guestChoiceOpen = false;
+		pendingGuestTier = null;
+		if (tier) void buy(tier);
 	}
 
 	function messageFrom(e: unknown): string {
@@ -104,8 +133,12 @@
 				/>
 			</svg>
 			<p class="text-base-900 dark:text-base-50 text-sm">
-				Payment complete! Your tickets appear below as soon as they're issued — refresh in a moment
-				if they haven't yet.
+				{#if loggedIn}
+					Payment complete! Your tickets appear below as soon as they're issued — refresh in a
+					moment if they haven't yet.
+				{:else}
+					Payment complete! Your tickets will be sent to the email address used at checkout.
+				{/if}
 			</p>
 		</div>
 	{/if}
@@ -139,7 +172,7 @@
 								variant="secondary"
 								class="shrink-0"
 							>
-								View pass
+								View ticket
 							</Button>
 						{/if}
 					</li>
@@ -148,86 +181,103 @@
 		</div>
 	{/if}
 
-	<ul class="flex flex-col gap-4">
-		{#each ticketing.tiers as tier (tier.tierId)}
-			<li class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-				<div class="min-w-0">
-					<p class="text-base-900 dark:text-base-50 text-sm font-semibold">{tier.title}</p>
-					{#if tier.description}
-						<p class="text-base-600 dark:text-base-400 mt-0.5 text-xs">{tier.description}</p>
-					{/if}
-					<p class="text-base-600 dark:text-base-400 mt-0.5 text-xs">
-						<span class="text-base-900 dark:text-base-50 font-semibold tabular-nums">
-							{formatTicketPrice(tier.unitAmount, tier.currency)}
-						</span>
-						{#if tier.status === 'sold-out' || tier.availableQuantity === 0}
-							· Sold out
-						{:else if tier.status !== 'available'}
-							· Not on sale
-						{:else if tier.availableQuantity <= 10}
-							· <span class="tabular-nums">{tier.availableQuantity}</span> left
+	{#if salesClosed}
+		<p class="text-base-500 dark:text-base-400 text-sm">Ticket sales have ended.</p>
+	{:else}
+		<ul class="flex flex-col gap-4">
+			{#each ticketing.tiers as tier (tier.tierId)}
+				<li class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+					<div class="min-w-0">
+						<p class="text-base-900 dark:text-base-50 text-sm font-semibold">{tier.title}</p>
+						{#if tier.description}
+							<p class="text-base-600 dark:text-base-400 mt-0.5 text-xs">{tier.description}</p>
 						{/if}
-					</p>
-				</div>
-				{#if isBuyable(tier)}
-					<div class="flex shrink-0 items-center gap-3">
-						{#if loggedIn}
-							{#if !isFree(tier) && maxFor(tier) > 1}
-								<div class="flex items-center gap-1.5">
-									<button
-										type="button"
-										class={stepperButtonClass}
-										aria-label="Fewer tickets"
-										disabled={quantityFor(tier) <= 1 || buyingTierId !== null}
-										onclick={() => adjustQuantity(tier, -1)}
-									>
-										&minus;
-									</button>
-									<span class="w-5 text-center text-sm tabular-nums" aria-live="polite">
-										{quantityFor(tier)}
-									</span>
-									<button
-										type="button"
-										class={stepperButtonClass}
-										aria-label="More tickets"
-										disabled={quantityFor(tier) >= maxFor(tier) || buyingTierId !== null}
-										onclick={() => adjustQuantity(tier, 1)}
-									>
-										+
-									</button>
-								</div>
+						<p class="text-base-600 dark:text-base-400 mt-0.5 text-xs">
+							<span class="text-base-900 dark:text-base-50 font-semibold tabular-nums">
+								{formatTicketPrice(tier.unitAmount, tier.currency)}
+							</span>
+							{#if tier.status === 'sold-out' || tier.availableQuantity === 0}
+								· Sold out
+							{:else if tier.status !== 'available'}
+								· Not on sale
+							{:else if tier.availableQuantity <= 10}
+								· <span class="tabular-nums">{tier.availableQuantity}</span> left
 							{/if}
-							<Button
-								onclick={() => buy(tier)}
-								disabled={buyingTierId !== null || !onbuy}
-								class="shrink-0"
-							>
-								{buyingTierId === tier.tierId
-									? 'Starting…'
-									: isFree(tier)
-										? 'Claim ticket'
-										: 'Get tickets'}
-							</Button>
-						{:else}
-							<Button onclick={() => onlogin?.()} class="shrink-0">Log in to get tickets</Button>
-						{/if}
+						</p>
 					</div>
-				{/if}
-			</li>
-		{/each}
-	</ul>
+					{#if isBuyable(tier)}
+						<div class="flex shrink-0 items-center gap-3">
+							{#if isFree(tier) && !loggedIn}
+								<Button onclick={() => onlogin?.()} class="shrink-0">Log in to claim ticket</Button>
+							{:else}
+								{#if !isFree(tier) && maxFor(tier) > 1}
+									<div class="flex items-center gap-1.5">
+										<button
+											type="button"
+											class={stepperButtonClass}
+											aria-label="Fewer tickets"
+											disabled={quantityFor(tier) <= 1 || buyingTierId !== null}
+											onclick={() => adjustQuantity(tier, -1)}
+										>
+											&minus;
+										</button>
+										<span class="w-5 text-center text-sm tabular-nums" aria-live="polite">
+											{quantityFor(tier)}
+										</span>
+										<button
+											type="button"
+											class={stepperButtonClass}
+											aria-label="More tickets"
+											disabled={quantityFor(tier) >= maxFor(tier) || buyingTierId !== null}
+											onclick={() => adjustQuantity(tier, 1)}
+										>
+											+
+										</button>
+									</div>
+								{/if}
+								<Button
+									onclick={() => startPurchase(tier)}
+									disabled={buyingTierId !== null || !onbuy}
+									class="shrink-0"
+								>
+									{buyingTierId === tier.tierId
+										? 'Starting…'
+										: isFree(tier)
+											? 'Claim ticket'
+											: 'Get tickets'}
+								</Button>
+							{/if}
+						</div>
+					{/if}
+				</li>
+			{/each}
+		</ul>
+	{/if}
 
 	{#if errorMessage}
 		<p class="mt-3 text-xs text-red-600 dark:text-red-400" role="alert">{errorMessage}</p>
 	{/if}
 
-	<p class="text-base-500 dark:text-base-400 mt-3 text-xs">
-		Checkout and ticket delivery are handled by
-		<a
-			href="https://atmosphere.money"
-			target="_blank"
-			rel="noopener noreferrer"
-			class="text-base-700 dark:text-base-300 hover:underline">Atmosphere Money</a
-		>.
-	</p>
+	{#if hasPaidTickets && !salesClosed}
+		<p
+			class="border-base-200 dark:border-base-800 text-base-500 dark:text-base-400 mt-4 border-t pt-3 text-[11px] leading-4"
+		>
+			Payments go directly to {hostName}.
+		</p>
+	{/if}
 </div>
+
+{#if !salesClosed}
+	<Modal bind:open={guestChoiceOpen}>
+		<h2 class="text-base-900 dark:text-base-50 text-xl font-bold">Save to Atmosphere and RSVP?</h2>
+		<p class="text-base-500 dark:text-base-400 mt-2 text-sm">
+			Your tickets will be emailed to the address you use at checkout either way. Log in first to
+			also save them to your Atmosphere account and RSVP as Going.
+		</p>
+		<div class="mt-6 flex flex-col gap-2 sm:flex-row-reverse">
+			<Button class="flex-1" onclick={logInBeforeCheckout}>Log in to Save & RSVP</Button>
+			<Button class="flex-1" variant="secondary" onclick={continueAsGuest}>Continue as guest</Button
+			>
+		</div>
+	</Modal>
+{/if}

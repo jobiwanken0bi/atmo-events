@@ -1,4 +1,4 @@
-import { error } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import type { ActorIdentifier } from '@atcute/lexicons';
 import {
 	flattenEventRecord,
@@ -18,9 +18,21 @@ import {
 import type { Client } from '@atcute/client';
 import { vodFromAtUri } from '$lib/vods';
 import { loadEventTicketing } from '$lib/atm/tickets-data';
-import { isConferenceEvent, getParentEventRef, parseEventUri } from '@atmo-dev/events-ui/conference';
+import {
+	clearMatchingTicketRsvpIntent,
+	discardTicketRsvpIntentsForEvent,
+	getTicketRsvpIntent
+} from '$lib/atm/ticket-rsvp-intent.server';
+import { isTicketCheckoutReturn, ticketReturnUrlWithoutCheckoutParams } from '$lib/atm/ticket-rsvp';
+import {
+	isConferenceEvent,
+	getParentEventRef,
+	parseEventUri
+} from '@atmo-dev/events-ui/conference';
+import { getDevBuyerRsvp, isDevBuyerDid } from '$lib/atproto/server/dev-account';
 
 type EventRecord = Awaited<ReturnType<typeof getEventRecordFromContrail>>;
+const TICKET_SUCCESS_FLASH_COOKIE = 'atm_ticket_success';
 
 /**
  * Fetch the event record with resilience: retry transient D1 errors, cache
@@ -69,13 +81,40 @@ async function loadEventRecordResilient(
 	}
 }
 
-export async function load({ params, locals, url, platform }) {
-	const client = getServerClient(platform!.env.DB);
+export async function load({ params, locals, url, platform, cookies }) {
 	const { rkey } = params;
 
 	if (!rkey) {
 		throw error(404, 'Event not found');
 	}
+
+	// Handle ATM's terminal return before touching Contrail/D1. This keeps the
+	// bearer out of the rendered URL even if event hydration is slow or fails.
+	if (isTicketCheckoutReturn(url)) {
+		const returnStatus = url.searchParams.get('tickets');
+		if (returnStatus === 'success') {
+			// The clean follow-up request consumes this harmless, path-scoped marker
+			// so guest and signed-in buyers still see purchase confirmation.
+			cookies.set(TICKET_SUCCESS_FLASH_COOKIE, '1', {
+				httpOnly: true,
+				maxAge: 60,
+				path: url.pathname,
+				sameSite: 'lax',
+				secure: url.protocol === 'https:'
+			});
+		} else if (locals.did) {
+			clearMatchingTicketRsvpIntent(cookies, {
+				buyerDid: locals.did,
+				eventUri: `at://${params.actor}/community.lexicon.calendar.event/${rkey}`,
+				checkoutToken: url.searchParams.get('session')!
+			});
+		}
+		throw redirect(303, ticketReturnUrlWithoutCheckoutParams(url));
+	}
+
+	const justPurchased = cookies.get(TICKET_SUCCESS_FLASH_COOKIE) === '1';
+
+	const client = getServerClient(platform!.env.DB);
 
 	// Fetch the event by actor (handle or DID) — contrail resolves a handle in
 	// the URI authority server-side, so there's no separate app-side resolution
@@ -100,17 +139,26 @@ export async function load({ params, locals, url, platform }) {
 	// may be a handle) for all downstream lookups that need a DID.
 	const did = eventData.did;
 
+	const pendingRsvpIntent = locals.did
+		? getTicketRsvpIntent(cookies, { buyerDid: locals.did, eventUri })
+		: null;
+	const externalSource = (eventData.additionalData as Record<string, unknown> | undefined)
+		?.externalSource as { url?: string; rsvpMode?: 'external_only' | 'atmo_too' } | undefined;
+	const rsvpControlsAvailable = !(
+		(externalSource?.rsvpMode === 'external_only' && !!externalSource.url) ||
+		(eventData.endsAt && new Date(eventData.endsAt) < new Date())
+	);
+	if (pendingRsvpIntent && locals.did && !rsvpControlsAvailable) {
+		discardTicketRsvpIntentsForEvent(cookies, { buyerDid: locals.did, eventUri });
+	}
+	const autoRsvpPending = !!pendingRsvpIntent && rsvpControlsAvailable;
+
 	// Atmosphere Tickets (opt-in): tier availability + the signed-in viewer's
 	// own tickets for this event. Resolves to null — and the page renders no
 	// tickets section — unless the ATM_* vars are set AND the host configured
 	// ticket tiers for this event's AT-URI. Best-effort and started early so it
 	// overlaps the hydration fan-out below; it never throws.
-	const atmTicketsPromise = loadEventTicketing(
-		platform!.env,
-		eventUri,
-		locals.did,
-		url.searchParams.get('tickets') === 'success'
-	);
+	const atmTicketsPromise = loadEventTicketing(platform!.env, eventUri, locals.did, justPurchased);
 
 	// A conference is just an event with type=conference; its talks are events
 	// pointing back at it via additionalData.parentEvent.
@@ -155,7 +203,9 @@ export async function load({ params, locals, url, platform }) {
 			interestedCount: 0
 		})),
 		locals.did
-			? getViewerRsvpFromContrail(client, {
+			? isDevBuyerDid(locals.did)
+				? Promise.resolve(getDevBuyerRsvp(eventUri))
+				: getViewerRsvpFromContrail(client, {
 					eventUri,
 					actor: locals.did
 				}).catch(() => null)
@@ -234,6 +284,10 @@ export async function load({ params, locals, url, platform }) {
 			};
 	}
 
+	// Consume the one-shot success message only once the event page is ready to
+	// return successfully. A transient hydration 503 must leave it for retry.
+	if (justPurchased) cookies.delete(TICKET_SUCCESS_FLASH_COOKIE, { path: url.pathname });
+
 	return {
 		ogImage: `${url.origin}${url.pathname}/og.png`,
 		eventData,
@@ -241,7 +295,7 @@ export async function load({ params, locals, url, platform }) {
 		rkey,
 		hostProfile: getHostProfile(did, fullEventRecord.profiles) ?? null,
 		attendees,
-		viewerRsvpStatus: getRsvpStatus(viewerRsvpRecord?.value?.status),
+		viewerRsvpStatus: getRsvpStatus(viewerRsvpRecord?.value?.status as string | undefined),
 		viewerRsvpRkey: viewerRsvpRecord?.rkey ?? null,
 		parentEvent,
 		parentEventActor,
@@ -254,6 +308,7 @@ export async function load({ params, locals, url, platform }) {
 		conferenceRsvpRkeys,
 		conferenceVods,
 		atmTickets: await atmTicketsPromise,
+		autoRsvpPending,
 		loggedIn: !!locals.did,
 		speakerProfiles: speakerProfiles as Array<{
 			id?: string;

@@ -558,6 +558,7 @@ export type AtmUpdateTicketEventInput = {
   eventId: string;
   title?: string;
   startsAt?: string | null;
+  endsAt?: string | null;
   eventCid?: string | null;
   imageUrl?: string | null;
   status?: AtmTicketEventStatus;
@@ -762,6 +763,13 @@ export type AtmTicketSummary = {
   eventId?: string;
   eventUri?: string;
   status?: string;
+  ticketNumber?: string;
+  scanUrl?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  event?: AtmTicketEventSummary;
+  tier?: AtmTicketTierSummary;
+  presentation?: AtmTicketPresentationSummary;
   [key: string]: unknown;
 };
 
@@ -788,6 +796,31 @@ export type AtmTicketEventSummary = {
   uri?: string;
   title?: string;
   startsAt?: string;
+  endsAt?: string;
+  [key: string]: unknown;
+};
+
+export type AtmTicketPresentationSummary = {
+  iconUrl?: string;
+  event?: {
+    uri?: string;
+    title?: string;
+    startsAt?: string;
+    endsAt?: string;
+    imageUrl?: string;
+    [key: string]: unknown;
+  };
+  tier?: {
+    title?: string;
+    [key: string]: unknown;
+  };
+  organizer?: {
+    did?: string;
+    handle?: string;
+    name?: string;
+    avatarUrl?: string;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 };
 
@@ -1059,6 +1092,7 @@ export type AtmProfile = {
 };
 
 export type AtmTicketAvailability = {
+  event?: AtmTicketEventSummary;
   eventId?: string;
   eventUri?: string;
   environment?: AtmEnvironment;

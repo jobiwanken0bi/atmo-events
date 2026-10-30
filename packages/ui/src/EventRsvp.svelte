@@ -2,6 +2,7 @@
 	import * as TID from '@atcute/tid';
 	import { Avatar, Button } from '@foxui/core';
 	import { launchConfetti } from '@foxui/visual';
+	import { onDestroy } from 'svelte';
 	import type { EditorAdapter, EditorViewer } from './editor/adapter.js';
 
 	let {
@@ -12,9 +13,12 @@
 		spaceUri = null,
 		adapter,
 		viewer,
+		autoRsvpGoing = false,
+		autoRsvpRkey = null,
 		onrsvp,
 		oncancel,
-		onlogin
+		onlogin,
+		onAutoRsvpComplete
 	}: {
 		eventUri: string;
 		eventCid: string | null;
@@ -24,25 +28,34 @@
 		spaceUri?: string | null;
 		adapter: EditorAdapter;
 		viewer: EditorViewer;
+		/** One-shot signal used after a verified ticket purchase. */
+		autoRsvpGoing?: boolean;
+		/** Deterministic key supplied by the signed purchase intent. */
+		autoRsvpRkey?: string | null;
 		onrsvp?: (status: 'going' | 'interested', rkey: string) => void;
 		oncancel?: () => void;
 		onlogin?: () => void;
+		onAutoRsvpComplete?: () => void;
 	} = $props();
 
-	let rsvpStatusOverride: 'going' | 'interested' | 'notgoing' | null | undefined = $state(
-		undefined
-	);
+	let rsvpStatusOverride: 'going' | 'interested' | 'notgoing' | null | undefined =
+		$state(undefined);
 	let rsvpRkeyOverride: string | null | undefined = $state(undefined);
 	let rsvpSubmitting = $state(false);
+	let automaticRsvpHandled = $state(false);
+	let automaticRsvpAttempts = $state(0);
+	let automaticRsvpRetry: ReturnType<typeof setTimeout> | undefined;
 
-	let rsvpStatus = $derived(rsvpStatusOverride !== undefined ? rsvpStatusOverride : initialRsvpStatus);
+	let rsvpStatus = $derived(
+		rsvpStatusOverride !== undefined ? rsvpStatusOverride : initialRsvpStatus
+	);
 	let rsvpRkey = $derived(rsvpRkeyOverride !== undefined ? rsvpRkeyOverride : initialRsvpRkey);
 
-	async function submitRsvp(status: 'going' | 'interested') {
-		if (!viewer.isLoggedIn || !viewer.did) return;
+	async function submitRsvp(status: 'going' | 'interested', automatic = false): Promise<boolean> {
+		if (!viewer.isLoggedIn || !viewer.did) return false;
 		rsvpSubmitting = true;
 		try {
-			const key = rsvpRkey ?? TID.now();
+			const key = rsvpRkey ?? (automatic ? autoRsvpRkey : null) ?? TID.now();
 			const record = {
 				$type: 'community.lexicon.calendar.rsvp',
 				createdWith: 'https://atmo.rsvp',
@@ -58,7 +71,7 @@
 			if (spaceUri) {
 				if (!adapter.putSpaceRecord) {
 					console.error('putSpaceRecord not supported by this adapter');
-					return;
+					return false;
 				}
 				const result = await adapter.putSpaceRecord({
 					spaceUri,
@@ -75,9 +88,7 @@
 						record
 					});
 					ok = true;
-					adapter.notifyUpdate?.(
-						`at://${viewer.did}/community.lexicon.calendar.rsvp/${key}`
-					);
+					adapter.notifyUpdate?.(`at://${viewer.did}/community.lexicon.calendar.rsvp/${key}`);
 				} catch (e) {
 					console.error('RSVP putRecord failed:', e);
 				}
@@ -88,13 +99,51 @@
 				rsvpRkeyOverride = key;
 				launchConfetti();
 				onrsvp?.(status, key);
+				if (!automatic && autoRsvpGoing) onAutoRsvpComplete?.();
 			}
+			return ok;
 		} catch (e) {
 			console.error('Failed to submit RSVP:', e);
+			return false;
 		} finally {
 			rsvpSubmitting = false;
 		}
 	}
+
+	$effect(() => {
+		if (!autoRsvpGoing) {
+			automaticRsvpHandled = false;
+			automaticRsvpAttempts = 0;
+			if (automaticRsvpRetry) clearTimeout(automaticRsvpRetry);
+			return;
+		}
+		if (automaticRsvpHandled || rsvpSubmitting || !viewer.isLoggedIn || !viewer.did) {
+			return;
+		}
+		automaticRsvpHandled = true;
+		if (rsvpStatus === 'going') {
+			onAutoRsvpComplete?.();
+			return;
+		}
+		automaticRsvpAttempts += 1;
+		void submitRsvp('going', true).then((ok) => {
+			if (ok) {
+				onAutoRsvpComplete?.();
+				return;
+			}
+			if (autoRsvpGoing && automaticRsvpAttempts < 3) {
+				automaticRsvpRetry = setTimeout(() => {
+					automaticRsvpHandled = false;
+				}, automaticRsvpAttempts * 1_000);
+			} else {
+				console.warn('Automatic RSVP failed; leaving the manual RSVP controls available.');
+			}
+		});
+	});
+
+	onDestroy(() => {
+		if (automaticRsvpRetry) clearTimeout(automaticRsvpRetry);
+	});
 
 	async function cancelRsvp() {
 		if (!viewer.isLoggedIn || !viewer.did || !rsvpRkey) return;
@@ -115,9 +164,7 @@
 					collection: 'community.lexicon.calendar.rsvp',
 					rkey: rsvpRkey
 				});
-				adapter.notifyUpdate?.(
-					`at://${viewer.did}/community.lexicon.calendar.rsvp/${rsvpRkey}`
-				);
+				adapter.notifyUpdate?.(`at://${viewer.did}/community.lexicon.calendar.rsvp/${rsvpRkey}`);
 			}
 			rsvpStatusOverride = null;
 			rsvpRkeyOverride = null;
@@ -137,7 +184,12 @@
 		<div class="flex items-center justify-between gap-4">
 			<p class="text-base-600 dark:text-base-400 text-sm">Log in to RSVP to this event</p>
 
-			<Button onclick={() => { onlogin?.(); adapter.requestLogin(); }}>Log in to RSVP</Button>
+			<Button
+				onclick={() => {
+					onlogin?.();
+					adapter.requestLogin();
+				}}>Log in to RSVP</Button
+			>
 		</div>
 	{:else if rsvpStatus === 'going'}
 		<div class="flex items-center justify-between">

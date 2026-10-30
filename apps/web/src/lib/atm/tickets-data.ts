@@ -7,7 +7,8 @@
 import type { EventTicketingView, TicketTierView, ViewerTicketView } from '@atmo-dev/events-ui';
 import { getAtmHandle } from './client';
 import { atmConfigured, getAtmConfig } from './config';
-import { AtmApiError, type AtmTicketAvailability } from './sdk';
+import { AtmApiError, type AtmTicketAvailability, type AtmTicketSummary } from './sdk';
+import { buildViewerTicketBadges, ticketEventUri } from './ticket-badges';
 
 type Env = App.Platform['env'];
 
@@ -135,41 +136,101 @@ function toTierViews(availability: AtmTicketAvailability): TicketTierView[] | nu
  * The signed-in viewer's issued tickets for this event (app-scoped: ATM only
  * returns tickets this app originated). Uncached — per-user data.
  */
-async function loadViewerTickets(
+export async function loadViewerTickets(
 	env: Env,
 	eventUri: string,
 	viewerDid: string
 ): Promise<ViewerTicketView[]> {
-	const handle = await getAtmHandle(env);
-	if (!handle) return [];
 	try {
-		const result = await handle.atm.listBuyerTickets({
-			environment: handle.environment,
-			buyerDid: viewerDid,
-			limit: 100
-		});
-		return (result.tickets ?? [])
+		const tickets = await listAllBuyerTickets(env, viewerDid);
+		return tickets
 			.filter((ticket) => {
-				const event = ticket.event as { uri?: string } | undefined;
-				return event?.uri === eventUri;
+				return ticketEventUri(ticket) === eventUri;
 			})
-			.map(
-				(ticket): ViewerTicketView => ({
-					id: String(ticket.id ?? ticket.ticketId ?? ''),
-					ticketNumber: String(ticket.ticketNumber ?? ''),
-					status: String(ticket.status ?? 'active'),
-					tierTitle:
-						typeof (ticket.tier as { title?: string } | undefined)?.title === 'string'
-							? (ticket.tier as { title: string }).title
-							: undefined,
-					scanUrl: typeof ticket.scanUrl === 'string' ? ticket.scanUrl : undefined
-				})
-			)
+			.map(toViewerTicket)
 			.filter((ticket) => ticket.id);
 	} catch (e) {
 		console.error('[atm] listBuyerTickets failed:', e);
 		return [];
+	}
+}
+
+/**
+ * Return the minimal event → Atmosphere Tickets icon map needed by Calendar.
+ * The ATM response also contains private pass URLs; those are discarded and
+ * never serialized into calendar page data.
+ */
+export async function loadViewerTicketBadges(
+	env: Env,
+	viewerDid: string
+): Promise<Record<string, string>> {
+	try {
+		const config = getAtmConfig(env);
+		if (!config) return {};
+		const fallbackIconUrl = new URL('/atmosphere-tickets.svg', config.brokerUrl).toString();
+		return buildViewerTicketBadges(await listAllBuyerTickets(env, viewerDid), fallbackIconUrl);
+	} catch (e) {
+		// Ticket decoration is additive. Calendar remains fully usable during an
+		// ATM outage and will show the icon again on the next successful load.
+		console.error('[atm] calendar ticket badges load failed:', e);
+		return {};
+	}
+}
+
+/** Follow ATM's opaque cursor, de-duplicating defensively across pages. */
+async function listAllBuyerTickets(env: Env, viewerDid: string): Promise<AtmTicketSummary[]> {
+	const handle = await getAtmHandle(env);
+	if (!handle) throw new Error('ATM is not configured');
+
+	const tickets: AtmTicketSummary[] = [];
+	const seenTicketIds = new Set<string>();
+	const seenCursors = new Set<string>();
+	let cursor: string | undefined;
+
+	try {
+		// The route caps pages at 100 rows. The outer bound is a safety guard
+		// against a broken/repeating upstream cursor, not a normal product limit.
+		for (let page = 0; page < 100; page += 1) {
+			const result = await handle.atm.listBuyerTickets({
+				environment: handle.environment,
+				buyerDid: viewerDid,
+				limit: 100,
+				...(cursor ? { cursor } : {})
+			});
+			for (const ticket of result.tickets ?? []) {
+				const id = stringValue(ticket.id ?? ticket.ticketId);
+				if (!id || seenTicketIds.has(id)) continue;
+				seenTicketIds.add(id);
+				tickets.push(ticket);
+			}
+
+			const nextCursor = stringValue(result.cursor);
+			if (!nextCursor || seenCursors.has(nextCursor)) break;
+			seenCursors.add(nextCursor);
+			cursor = nextCursor;
+		}
+		return tickets;
 	} finally {
 		await handle.flush();
 	}
+}
+
+function stringValue(value: unknown): string | undefined {
+	return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function ticketTierTitle(ticket: AtmTicketSummary): string | undefined {
+	return stringValue(ticket.tier?.title) ?? stringValue(ticket.presentation?.tier?.title);
+}
+
+function toViewerTicket(ticket: AtmTicketSummary): ViewerTicketView {
+	const status = stringValue(ticket.status) ?? 'active';
+	const scanUrl = stringValue(ticket.scanUrl);
+	return {
+		id: stringValue(ticket.id ?? ticket.ticketId) ?? '',
+		ticketNumber: stringValue(ticket.ticketNumber) ?? '',
+		status,
+		tierTitle: ticketTierTitle(ticket),
+		...(status === 'active' && scanUrl ? { scanUrl } : {})
+	};
 }

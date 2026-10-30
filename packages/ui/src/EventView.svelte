@@ -30,7 +30,12 @@
 	import ExternalRsvpNotice from './event-view/ExternalRsvpNotice.svelte';
 	import TicketsSection from './event-view/TicketsSection.svelte';
 	import type { EventTicketingView } from './event-view/tickets.js';
-	import { buildDescriptionHtml, getLocationData, resolveGeoLocation, type GeoLocation } from './event-view/format';
+	import {
+		buildDescriptionHtml,
+		getLocationData,
+		resolveGeoLocation,
+		type GeoLocation
+	} from './event-view/format';
 
 	let {
 		data,
@@ -39,7 +44,10 @@
 		pageUrl,
 		embedMode = false,
 		shareUrlOverride,
-		onBuyTickets
+		onBuyTickets,
+		autoRsvpGoing = false,
+		autoRsvpRkey = null,
+		onAutoRsvpComplete
 	}: {
 		data: any;
 		adapter: EditorAdapter;
@@ -55,12 +63,18 @@
 		 *  only when the server load put `atmTickets` on `data` (ATM configured
 		 *  and the host set up ticket tiers for this event). */
 		onBuyTickets?: (input: { tierId: string; quantity: number }) => Promise<void>;
+		/** One-shot signal set only after ATM reports an issued ticket for this viewer. */
+		autoRsvpGoing?: boolean;
+		/** Stable signed-intent key so concurrent tabs PUT the same RSVP record. */
+		autoRsvpRkey?: string | null;
+		onAutoRsvpComplete?: () => void;
 	} = $props();
 
 	let eventData: FlatEventRecord = $derived(data.eventData);
 	let did: string = $derived(data.actorDid);
 	let rkey: string = $derived(data.rkey);
 	let hostProfile = $derived(data.hostProfile);
+	let hostName: string = $derived(hostProfile?.displayName || hostProfile?.handle || did);
 	let attendees = $derived(data.attendees);
 
 	let theme: EventTheme = $derived(eventData.theme ?? defaultTheme);
@@ -93,9 +107,7 @@
 	// root, even when the RSVPer is the host.
 	let canSetEventComments = $state(false);
 	let isHost = $derived(!!viewer.did && viewer.did === did);
-	let hasComments = $derived(
-		!!eventData.bskyPostRef?.showComments && !!eventData.bskyPostRef?.uri
-	);
+	let hasComments = $derived(!!eventData.bskyPostRef?.showComments && !!eventData.bskyPostRef?.uri);
 	let aboutCommentsTab = $state<'about' | 'comments'>('about');
 
 	onMount(async () => {
@@ -148,9 +160,7 @@
 		return null;
 	});
 
-	let descriptionHtml = $derived(
-		buildDescriptionHtml(eventData.description, eventData.facets)
-	);
+	let descriptionHtml = $derived(buildDescriptionHtml(eventData.description, eventData.facets));
 
 	let eventUri = $derived(`at://${did}/community.lexicon.calendar.event/${rkey}`);
 
@@ -182,13 +192,23 @@
 	// Atmosphere Tickets: present only when the page's server load resolved
 	// ticket tiers for this event (ATM configured + host set up ticketing).
 	let atmTickets: EventTicketingView | null = $derived(data.atmTickets ?? null);
+	let hasViewerTicketAccess = $derived(
+		atmTickets?.viewerTickets.some((ticket) => ticket.status === 'active' && !!ticket.scanUrl) ??
+			false
+	);
+	let showTicketsSection = $derived(
+		!!atmTickets &&
+			(atmTickets.justPurchased ||
+				hasViewerTicketAccess ||
+				(!isPast && atmTickets.tiers.length > 0))
+	);
 
 	let vodCurrentTime = $state(0);
 	let vodApi: VodPlayerApi | undefined = $state();
 
 	let attendeesRef: EventAttendees | undefined = $state();
 
-	function handleRsvp(status: 'going' | 'interested') {
+	function handleRsvp(status: 'going' | 'interested', _rkey: string) {
 		if (!viewer.did) return;
 		attendeesRef?.addAttendee({
 			did: viewer.did,
@@ -323,15 +343,18 @@
 					</div>
 				{/if}
 
+				{#if showTicketsSection && atmTickets}
+					<TicketsSection
+						ticketing={atmTickets}
+						loggedIn={viewer.isLoggedIn}
+						{hostName}
+						salesClosed={isPast}
+						onbuy={onBuyTickets}
+						onlogin={() => adapter.requestLogin()}
+					/>
+				{/if}
+
 				{#if !isPast}
-					{#if atmTickets && atmTickets.tiers.length > 0}
-						<TicketsSection
-							ticketing={atmTickets}
-							loggedIn={viewer.isLoggedIn}
-							onbuy={onBuyTickets}
-							onlogin={() => adapter.requestLogin()}
-						/>
-					{/if}
 					{#if rsvpExternalOnly && externalSource?.url}
 						<ExternalRsvpNotice url={externalSource.url} />
 					{:else}
@@ -343,8 +366,11 @@
 							spaceUri={data.spaceUri ?? null}
 							{adapter}
 							{viewer}
+							{autoRsvpGoing}
+							{autoRsvpRkey}
 							onrsvp={handleRsvp}
 							oncancel={handleRsvpCancel}
+							{onAutoRsvpComplete}
 						/>
 					{/if}
 				{/if}
